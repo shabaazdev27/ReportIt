@@ -1,0 +1,116 @@
+# ticket-orchestrator.yaml - Serverless Ticket Lifecycle Orchestrator
+main:
+  params: [event]
+  steps:
+    - init_variables:
+        assign:
+          - project_id: "reduce-carbon-footprint-613b1"
+          - database_id: "(default)"
+          - ticket_data: ${event.data}
+          - ticket_id: ${ticket_data.id}
+
+    - run_vertex_ai_classification:
+        call: http.post
+        args:
+          url: ${"https://us-central1-aiplatform.googleapis.com/v1/projects/" + project_id + "/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent"}
+          auth:
+            type: OAuth2
+          body:
+            contents:
+              - role: "user"
+                parts:
+                  - text: ${"Classify this civic issue description: " + ticket_data.description + ". Output JSON with fields: category (pothole, water_leak, garbage, streetlight, other), severity (minor, major, hazardous), ai_summary, and ai_confidence."}
+            generationConfig:
+              responseMimeType: "application/json"
+        result: gemini_response
+
+    - parse_ai_results:
+        assign:
+          - raw_text: ${gemini_response.body.candidates[0].content.parts[0].text}
+          - ai_payload: ${json.decode(raw_text)}
+
+    - compute_sla_deadlines:
+        assign:
+          - sla_hours: 120 # Default
+          - category: ${ai_payload.category}
+        next: check_water_leak
+
+    - check_water_leak:
+        switch:
+          - condition: ${category == "water_leak"}
+            assign:
+              - sla_hours: 12
+            next: save_to_firestore
+          - condition: ${category == "garbage"}
+            assign:
+              - sla_hours: 24
+            next: save_to_firestore
+          - condition: ${category == "pothole"}
+            assign:
+              - sla_hours: 48
+            next: save_to_firestore
+          - condition: ${category == "streetlight"}
+            assign:
+              - sla_hours: 72
+            next: save_to_firestore
+
+    - save_to_firestore:
+        call: http.post
+        args:
+          url: ${"https://firestore.googleapis.com/v1/projects/" + project_id + "/databases/" + database_id + "/documents/tickets?documentId=" + ticket_id}
+          auth:
+            type: OAuth2
+          body:
+            fields:
+              id:
+                stringValue: ${ticket_id}
+              category:
+                stringValue: ${category}
+              severity:
+                stringValue: ${ai_payload.severity}
+              status:
+                stringValue: "submitted"
+              description:
+                stringValue: ${ticket_data.description}
+              ai_summary:
+                stringValue: ${ai_payload.ai_summary}
+              ai_confidence:
+                doubleValue: ${ai_payload.ai_confidence}
+              ward:
+                stringValue: ${ticket_data.ward}
+              created_at:
+                stringValue: ${time.format(time.now())}
+              escalation_level:
+                integerValue: 0
+        result: firestore_res
+
+    - sync_to_bigquery:
+        call: http.post
+        args:
+          url: ${"https://bigquery.googleapis.com/bigquery/v2/projects/" + project_id + "/datasets/reportit/tables/tickets/insertAll"}
+          auth:
+            type: OAuth2
+          body:
+            rows:
+              - json:
+                  id: ${ticket_id}
+                  category: ${category}
+                  severity: ${ai_payload.severity}
+                  status: "submitted"
+                  description: ${ticket_data.description}
+                  ai_summary: ${ai_payload.ai_summary}
+                  ai_confidence: ${ai_payload.ai_confidence}
+                  latitude: ${ticket_data.latitude}
+                  longitude: ${ticket_data.longitude}
+                  ward: ${ticket_data.ward}
+                  created_at: ${time.format(time.now())}
+                  sla_deadline: ${time.format(time.now() + sla_hours * 3600)}
+                  escalation_level: 0
+        result: bq_res
+
+    - completion_check:
+        return:
+          status: "SUCCESS"
+          ticket_id: ${ticket_id}
+          category: ${category}
+          sla_hours: ${sla_hours}

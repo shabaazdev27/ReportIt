@@ -1,0 +1,22 @@
+{
+  "name": "reportit-backend",
+  "version": "1.0.0",
+  "description": "ReportIt local Express server orchestrator",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "test": "node test.js"
+  },
+  "dependencies": {
+    "@google-cloud/bigquery": "^8.3.1",
+    "@google-cloud/firestore": "^8.6.0",
+    "@google-cloud/vertexai": "^1.12.0",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2"
+  },
+  "devDependencies": {
+    "c8": "^11.0.0"
+  }
+}

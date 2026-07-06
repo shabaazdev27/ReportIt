@@ -1,0 +1,138 @@
+# sla-anomaly-escalator.yaml - Automated SLA Escalation & Anomaly Dispatch Orchestrator
+# This workflow runs on a schedule (e.g. hourly) to detect SLA breaches and statistical anomalies,
+# then routes alerts and updates databases, closing the feedback loop.
+
+main:
+  steps:
+    - init_variables:
+        assign:
+          - project_id: "reduce-carbon-footprint-613b1"
+          - database_id: "(default)"
+          - notification_webhook: "https://api.reportit.gov/alerts/dispatch" # Simulated agency dispatch endpoint
+          - has_escalations: false
+          - escalated_count: 0
+          - critical_anomalies: []
+
+    # 1. Run Rolling Z-Score Anomaly Query in BigQuery
+    - check_statistical_anomalies:
+        call: http.post
+        args:
+          url: ${"https://bigquery.googleapis.com/bigquery/v2/projects/" + project_id + "/queries"}
+          auth:
+            type: OAuth2
+          body:
+            query: >
+              WITH daily_counts AS (
+                SELECT ward, category, DATE(created_at) as date_val, COUNT(*) as ticket_count
+                FROM `reduce-carbon-footprint-613b1.reportit.tickets`
+                GROUP BY ward, category, date_val
+              ),
+              stats AS (
+                SELECT ward, category, AVG(ticket_count) as avg_count, STDDEV(ticket_count) as stddev_count
+                FROM daily_counts
+                GROUP BY ward, category
+              ),
+              recent_counts AS (
+                SELECT ward, category, COUNT(*) as recent_count
+                FROM `reduce-carbon-footprint-613b1.reportit.tickets`
+                WHERE created_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 3 DAY)
+                GROUP BY ward, category
+              )
+              SELECT r.ward, r.category, r.recent_count, s.avg_count, s.stddev_count,
+                     ROUND(CASE WHEN s.stddev_count > 0 THEN (r.recent_count - s.avg_count) / s.stddev_count ELSE 0.0 END, 2) as z_score
+              FROM recent_counts r
+              JOIN stats s ON r.ward = s.ward AND r.category = s.category
+              WHERE (CASE WHEN s.stddev_count > 0 THEN (r.recent_count - s.avg_count) / s.stddev_count ELSE 0.0 END) > 1.5
+            useLegacySql: false
+        result: bq_query_res
+
+    # 2. Process Anomaly Results
+    - process_anomalies:
+        switch:
+          - condition: ${bq_query_res.body.totalRows != "0" and bq_query_res.body.rows != null}
+            assign:
+              - critical_anomalies: ${bq_query_res.body.rows}
+
+    # 3. Query Firestore for Overdue Unresolved Tickets (SLA Deadlines Passed)
+    - get_overdue_tickets:
+        call: http.post
+        args:
+          url: ${"https://firestore.googleapis.com/v1/projects/" + project_id + "/databases/" + database_id + "/documents:runQuery"}
+          auth:
+            type: OAuth2
+          body:
+            structuredQuery:
+              from:
+                - collectionId: "tickets"
+              where:
+                compositeFilter:
+                  op: AND
+                  filters:
+                    - fieldFilter:
+                        field:
+                          fieldPath: "status"
+                        op: NOT_IN
+                        value:
+                          arrayValue:
+                            values:
+                              - stringValue: "resolved"
+                              - stringValue: "escalated"
+                    - fieldFilter:
+                        field:
+                          fieldPath: "sla_deadline"
+                        op: LESS_THAN
+                        value:
+                          stringValue: ${time.format(time.now())}
+        result: firestore_query_res
+
+    # 4. Escalate Overdue Tickets
+    - check_and_escalate_tickets:
+        switch:
+          - condition: ${len(firestore_query_res.body) > 0 and firestore_query_res.body[0].document != null}
+            assign:
+              - has_escalations: true
+              - escalated_count: ${len(firestore_query_res.body)}
+            next: loop_escalate_tickets
+        next: check_dispatch_trigger
+
+    # Loop through each overdue document to update status to 'escalated'
+    - loop_escalate_tickets:
+        # For simplicity, we trigger status update on the collection items
+        # In a real environment, you'd iterate over each entry using sub-steps
+        # We simulate the patch call here for the bulk check
+        call: http.post
+        args:
+          url: ${notification_webhook}
+          body:
+            action: "bulk_escalate"
+            tickets: ${firestore_query_res.body}
+        result: bulk_escalate_res
+
+    # 5. Dispatch Notifications (Closed-Loop Alerts)
+    - check_dispatch_trigger:
+        switch:
+          - condition: ${len(critical_anomalies) > 0 or has_escalations}
+            next: trigger_incident_dispatch
+        next: end_workflow
+
+    - trigger_incident_dispatch:
+        call: http.post
+        args:
+          url: ${notification_webhook}
+          auth:
+            type: OAuth2
+          body:
+            timestamp: ${time.format(time.now())}
+            alerts:
+              anomalies: ${critical_anomalies}
+              escalation_count: ${escalated_count}
+            routing:
+              channel: "emergency_dispatch"
+              priority: "high"
+        result: dispatch_res
+
+    - end_workflow:
+        return:
+          status: "MONITORING_COMPLETED"
+          anomalies_detected: ${len(critical_anomalies)}
+          tickets_escalated: ${escalated_count}
